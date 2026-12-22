@@ -1,0 +1,65 @@
+name: Batch Worker
+
+on:
+  workflow_dispatch:
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      indices: ${{ steps.prep.outputs.indices }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install Python deps
+        run: |
+          pip install --upgrade pip
+          pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib openai-whisper torch --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Prepare batch
+        id: prep
+        env:
+          PIPELINE_CONFIG_JSON: ${{ secrets.PIPELINE_CONFIG_JSON }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: python boot.py prepare
+
+  render:
+    needs: prepare
+    if: needs.prepare.outputs.indices != '[]' && needs.prepare.outputs.indices != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        idx: ${{ fromJson(needs.prepare.outputs.indices) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg libgl1 libglib2.0-0
+      - name: Install Python deps
+        run: |
+          pip install --upgrade pip
+          pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib \
+            yt-dlp pytubefix requests curl_cffi openai-whisper Pillow numpy \
+            opencv-python-headless pydub pyphen \
+            torch --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Run Task #${{ matrix.idx }}
+        env:
+          PIPELINE_CONFIG_JSON: ${{ secrets.PIPELINE_CONFIG_JSON }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          TASK_INDEX: ${{ matrix.idx }}
+        run: python boot.py render
