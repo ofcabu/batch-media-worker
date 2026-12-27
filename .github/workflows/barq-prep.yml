@@ -1,0 +1,74 @@
+name: Barq 4K Background Prep
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"
+
+concurrency:
+  group: barq-4k-prep
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      jobs: ${{ steps.list.outputs.jobs }}
+      has_jobs: ${{ steps.list.outputs.has_jobs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -q google-api-python-client google-auth-httplib2 google-auth-oauthlib
+      - id: list
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: python barq_boot.py discover
+
+  prep:
+    needs: discover
+    if: needs.discover.outputs.has_jobs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        job_file: ${{ fromJson(needs.discover.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+            ~/.cache/whisper
+          key: barq-models-v4-${{ runner.os }}
+      - name: Install system deps
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libgl1 libglib2.0-0
+      - name: Install Barq 4K Prep deps
+        run: |
+          pip install -q --extra-index-url https://download.pytorch.org/whl/cpu \
+            google-api-python-client google-auth-httplib2 google-auth-oauthlib \
+            torch torchvision torchaudio \
+            spandrel safetensors huggingface_hub opencv-python-headless \
+            curl_cffi openai-whisper "yt-dlp[default]" pytubefix pydub \
+            rapidocr-onnxruntime librosa ultralytics pillow numpy
+          pip install -q --no-deps whisperx || true
+      - name: Prep 4K Pack (${{ matrix.job_file }})
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          JOB_FILE: ${{ matrix.job_file }}
+        run: python barq_boot.py prep
