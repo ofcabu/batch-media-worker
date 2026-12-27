@@ -36,7 +36,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 14
       matrix:
         job_file: ${{ fromJson(needs.discover.outputs.jobs) }}
     steps:
@@ -50,9 +50,12 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
+            ~/.cache/pip
             ~/.cache/huggingface
             ~/.cache/whisper
-          key: barq-models-v4-${{ runner.os }}
+          key: barq-v41-fast-${{ runner.os }}
+          restore-keys: |
+            barq-v41-fast-
       - name: Install system deps
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libgl1 libglib2.0-0
       - name: Install Barq 4K Prep deps
