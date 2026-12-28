@@ -1,0 +1,207 @@
+name: Media Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      pipeline:
+        description: "Which pipeline to run"
+        required: true
+        default: "barq-all"
+        type: choice
+        options:
+          - barq-all
+          - barq-prep
+          - barq-render
+          - greylin
+          - all
+  schedule:
+    - cron: "*/30 * * * *"
+
+concurrency:
+  group: media-worker-${{ github.event.inputs.pipeline || 'cron' }}
+  cancel-in-progress: false
+
+env:
+  DRIVE_BOOT: |
+    import io, json, os, subprocess, sys
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+    from googleapiclient.discovery import build
+    from googleapiclient.http import MediaIoBaseDownload
+    target = sys.argv[1]
+    creds = Credentials(None, refresh_token=os.environ["GOOGLE_REFRESH_TOKEN"].strip(),
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=os.environ["GOOGLE_CLIENT_ID"].strip(),
+        client_secret=os.environ["GOOGLE_CLIENT_SECRET"].strip(),
+        scopes=["https://www.googleapis.com/auth/drive"])
+    creds.refresh(Request())
+    svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+    def find(name, parent=None, folder=False):
+        q = f"name='{name}' and trashed=false"
+        if folder: q += " and mimeType='application/vnd.google-apps.folder'"
+        if parent: q += f" and '{parent}' in parents"
+        r = svc.files().list(q=q, fields="files(id)", pageSize=5).execute(num_retries=4).get("files", [])
+        if not r: raise RuntimeError(f"Not found in Drive: {name}")
+        return r[0]["id"]
+    if target == "greylin":
+        cfg = json.loads(os.environ["PIPELINE_CONFIG_JSON"])
+        for v in cfg.values():
+            if isinstance(v, str) and v: print(f"::add-mask::{v}", flush=True)
+        fid = find("worker.py", cfg["system_files"])
+    else:
+        fid = find("barq_gha.py", find("Files", find("System", find("Barq", folder=True), folder=True), folder=True))
+    dst = f"/tmp/_{target}_live.py"
+    with open(dst, "wb") as fh:
+        dl = MediaIoBaseDownload(fh, svc.files().get_media(fileId=fid))
+        done = False
+        while not done: _, done = dl.next_chunk(num_retries=4)
+    sys.exit(subprocess.run([sys.executable, dst, *sys.argv[2:]]).returncode)
+
+jobs:
+  # ==================== BARQ PREP & 4K UPSCALING ====================
+  barq_prep_discover:
+    if: github.event_name == 'schedule' || github.event.inputs.pipeline == 'barq-all' || github.event.inputs.pipeline == 'barq-prep' || github.event.inputs.pipeline == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      jobs: ${{ steps.list.outputs.jobs }}
+      has_jobs: ${{ steps.list.outputs.has_jobs }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -q google-api-python-client google-auth-httplib2 google-auth-oauthlib
+      - id: list
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: python -c "$DRIVE_BOOT" barq discover_prep
+
+  barq_prep:
+    needs: barq_prep_discover
+    if: needs.barq_prep_discover.outputs.has_jobs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        job_file: ${{ fromJson(needs.barq_prep_discover.outputs.jobs) }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - uses: denoland/setup-deno@v2
+        with: { deno-version: v2.x }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+            ~/.cache/whisper
+          key: barq-v41-fast-${{ runner.os }}
+          restore-keys: barq-v41-fast-
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libgl1 libglib2.0-0
+      - run: pip install -q google-api-python-client google-auth-httplib2 google-auth-oauthlib
+      - name: Barq Prep (${{ matrix.job_file }})
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          JOB_FILE: ${{ matrix.job_file }}
+        run: python -c "$DRIVE_BOOT" barq prep
+
+  # ==================== BARQ 4K60 DIRECT RENDER ====================
+  barq_render_discover:
+    needs: [barq_prep_discover, barq_prep]
+    if: (!cancelled()) && (github.event_name == 'schedule' || github.event.inputs.pipeline == 'barq-all' || github.event.inputs.pipeline == 'barq-render' || github.event.inputs.pipeline == 'all')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      jobs: ${{ steps.list.outputs.jobs }}
+      has_jobs: ${{ steps.list.outputs.has_jobs }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -q google-api-python-client google-auth-httplib2 google-auth-oauthlib
+      - id: list
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: python -c "$DRIVE_BOOT" barq discover_render
+
+  barq_render:
+    needs: barq_render_discover
+    if: needs.barq_render_discover.outputs.has_jobs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        zip_file: ${{ fromJson(needs.barq_render_discover.outputs.jobs) }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: barq-render-pip-${{ runner.os }}
+          restore-keys: barq-render-pip-
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libgl1 libglib2.0-0
+      - run: pip install -q google-api-python-client google-auth-httplib2 google-auth-oauthlib
+      - name: Barq 4K60 Render (${{ matrix.zip_file }})
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          ZIP_FILE: ${{ matrix.zip_file }}
+        run: python -c "$DRIVE_BOOT" barq render
+
+  # ==================== GREYLIN WORKER ====================
+  greylin_prepare:
+    if: github.event.inputs.pipeline == 'greylin' || github.event.inputs.pipeline == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      indices: ${{ steps.prep.outputs.indices }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - run: pip install -q google-api-python-client google-auth-httplib2 google-auth-oauthlib openai-whisper torch --extra-index-url https://download.pytorch.org/whl/cpu
+      - id: prep
+        env:
+          PIPELINE_CONFIG_JSON: ${{ secrets.PIPELINE_CONFIG_JSON }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: python -c "$DRIVE_BOOT" greylin prepare
+
+  greylin_render:
+    needs: greylin_prepare
+    if: needs.greylin_prepare.outputs.indices != '[]' && needs.greylin_prepare.outputs.indices != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        idx: ${{ fromJson(needs.greylin_prepare.outputs.indices) }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - uses: denoland/setup-deno@v2
+        with: { deno-version: v2.x }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libgl1 libglib2.0-0
+      - run: |
+          pip install -q google-api-python-client google-auth-httplib2 google-auth-oauthlib \
+            yt-dlp pytubefix requests curl_cffi openai-whisper Pillow numpy \
+            opencv-python-headless pydub pyphen torch --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Greylin Task #${{ matrix.idx }}
+        env:
+          PIPELINE_CONFIG_JSON: ${{ secrets.PIPELINE_CONFIG_JSON }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          TASK_INDEX: ${{ matrix.idx }}
+        run: python -c "$DRIVE_BOOT" greylin render
