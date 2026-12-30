@@ -1,10 +1,10 @@
-name: Essay Vault 10x Parallel Downloader
+name: Essay Vault Overnight Downloader
 
 on:
   workflow_dispatch:
     inputs:
       batch:
-        description: "Run ALL 10 batches in parallel, or pick a single batch"
+        description: "Run ALL 10 batches sequentially overnight, or pick a single batch"
         required: true
         default: "ALL"
         type: choice
@@ -38,15 +38,15 @@ jobs:
   download-vault:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 1
       matrix:
         batch_id: ${{ fromJson(needs.plan.outputs.batches) }}
     env:
       BATCH_ID: ${{ matrix.batch_id }}
-      MAX_WORKERS: "6"
+      MAX_WORKERS: "2"
       GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
