@@ -1,0 +1,82 @@
+name: Essay Vault 10x Parallel Downloader
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: "Run ALL 10 batches in parallel, or pick a single batch"
+        required: true
+        default: "ALL"
+        type: choice
+        options:
+          - ALL
+          - B01
+          - B02
+          - B03
+          - B04
+          - B05
+          - B06
+          - B07
+          - B08
+          - B09
+          - B10
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      batches: ${{ steps.set-matrix.outputs.batches }}
+    steps:
+      - id: set-matrix
+        run: |
+          if [ "${{ inputs.batch }}" = "ALL" ]; then
+            echo 'batches=["B01","B02","B03","B04","B05","B06","B07","B08","B09","B10"]' >> $GITHUB_OUTPUT
+          else
+            echo 'batches=["${{ inputs.batch }}"]' >> $GITHUB_OUTPUT
+          fi
+
+  download-vault:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        batch_id: ${{ fromJson(needs.plan.outputs.batches) }}
+    env:
+      BATCH_ID: ${{ matrix.batch_id }}
+      MAX_WORKERS: "6"
+      GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+      GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+    steps:
+      - name: Install FFmpeg & Deno
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          curl -fsSL https://deno.land/install.sh | sh
+          echo "$HOME/.deno/bin" >> $GITHUB_PATH
+
+      - name: Install Python deps
+        run: |
+          python3 -m pip install -q -U "yt-dlp[default]" requests pillow opencv-python-headless rapidocr-onnxruntime
+
+      - name: Pull gatekeeper_gha.py from Drive & Run Batch
+        run: |
+          python3 - << 'EOF'
+          import os, requests
+          r = requests.post("https://oauth2.googleapis.com/token", data={
+              "client_id": os.environ["GOOGLE_CLIENT_ID"].strip(),
+              "client_secret": os.environ["GOOGLE_CLIENT_SECRET"].strip(),
+              "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"].strip(),
+              "grant_type": "refresh_token",
+          }, timeout=30)
+          r.raise_for_status()
+          tok = r.json()["access_token"]
+          h = {"Authorization": f"Bearer {tok}"}
+          q = "name = 'gatekeeper_gha.py' and trashed = false"
+          f = requests.get("https://www.googleapis.com/drive/v3/files", headers=h, params={"q": q, "orderBy": "modifiedTime desc", "pageSize": 1}, timeout=30).json()["files"][0]
+          code = requests.get(f"https://www.googleapis.com/drive/v3/files/{f['id']}?alt=media", headers=h, timeout=60).content
+          open("gatekeeper_gha.py", "wb").write(code)
+          EOF
+          python3 -u gatekeeper_gha.py
